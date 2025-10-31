@@ -1,0 +1,84 @@
+# Logs
+logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+node_modules
+dist
+dist-ssr
+*.local
+
+# Editor directories and files
+.vscode/*
+!.vscode/extensions.json
+.idea
+.DS_Store
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+
+# Environment variables (keep examples)
+.env
+.env.local
+.env.*
+!.env.example
+!.env*.example
+
+# Vite/Build caches
+.vite
+.vite/
+node_modules/.vite/
+.cache/
+.parcel-cache/
+
+# TypeScript
+*.tsbuildinfo
+
+# Coverage and test outputs
+coverage/
+.nyc_output/
+.jest/
+test-results/
+playwright-report/
+
+# Storybook
+storybook-static/
+
+# ESLint cache
+.eslintcache
+
+# Package managers
+.pnpm-store/
+.npmrc
+.pnpmrc
+.yarnrc
+.yarnrc.yml
+.yarn/
+.pnp.*
+
+# OS/Editor cruft (Windows/macOS)
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+.history/
+.vs/
+
+# Certificates/keys (sensitive)
+*.pem
+*.key
+*.crt
+*.pfx
+*.p12
+*.cer
+*.der
+*.jks
+*.keystore
+
+# Archives
+*.tgz

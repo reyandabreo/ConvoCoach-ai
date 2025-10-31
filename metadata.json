@@ -1,0 +1,7 @@
+{
+  "name": "ConvoCoach AI",
+  "description": "An interactive conversational voice application designed to act as a supportive AI partner. The app's primary goal is to help users improve their English conversation skills, overall speaking fluency, vocal clarity, and conversational confidence through practice and advanced, multi-faceted assessment.",
+  "requestFramePermissions": [
+    "microphone"
+  ]
+}

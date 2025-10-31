@@ -1,0 +1,12 @@
+/* Minimal placeholder to avoid 404; Tailwind is loaded via CDN in index.html */
+:root {
+  color-scheme: dark;
+}
+
+html, body, #root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+}
