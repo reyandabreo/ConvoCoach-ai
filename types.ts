@@ -29,6 +29,16 @@ export interface Scenario {
   description: string;
   prompt: string;
   icon?: FC<{className?: string}>;
+  type?: 'free-chat' | 'job-interview' | 'pitch' | 'small-talk';
+  features?: {
+    showTimer?: boolean;
+    showConfidenceMeter?: boolean;
+    showInvestmentMeter?: boolean;
+    showRapportScore?: boolean;
+    showStressMeter?: boolean;
+    showKeyPointsTracker?: boolean;
+  };
+  questions?: string[];
 }
 
 export interface RealtimeMetrics {
@@ -100,4 +110,5 @@ export interface SessionReportData {
 export interface TranscriptEntry {
   speaker: 'user' | 'ai';
   text: string;
+  timestamp?: string;
 }

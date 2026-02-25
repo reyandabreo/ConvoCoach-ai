@@ -14,8 +14,11 @@ export const useConvoCoach = (
     onSessionEnd: (report: SessionReportData | null) => void,
     onStateChange: (state: 'idle' | 'connecting' | 'listening' | 'speaking' | 'error') => void
 ) => {
+    console.log('🟢🟢🟢 useConvoCoach hook is being called/re-rendered');
+    
     const [transcript, setTranscript] = useState<TranscriptEntry[]>([]);
     const [inProgressTranscript, setInProgressTranscript] = useState('');
+    const [aiInProgressTranscript, setAiInProgressTranscript] = useState('');
     const [realtimeMetrics, setRealtimeMetrics] = useState<RealtimeMetrics>({
         pace: 0,
         fillerWords: 0,
@@ -32,20 +35,30 @@ export const useConvoCoach = (
     const isSessionOpenRef = useRef(false);
     const sessionSeqRef = useRef(0);
 
+    // Use ref to store transcript to avoid stale closures
+    const transcriptRef = useRef<TranscriptEntry[]>([]);
     const currentInputTranscriptionRef = useRef('');
     const currentOutputTranscriptionRef = useRef('');
     const turnStartTimeRef = useRef(0);
+    const userMessageFinalizedRef = useRef(false);
+    // Throttle UI updates to reduce flicker
+    const lastInputUiUpdateRef = useRef(0);
+    const lastAiUiUpdateRef = useRef(0);
+    const aiStreamingActiveRef = useRef(false);
 
     let nextStartTime = 0;
 
     const startSession = useCallback(async (systemInstruction: string, stream: MediaStream) => {
         // Increment session sequence to invalidate any in-flight older sessions
         const seq = ++sessionSeqRef.current;
+        transcriptRef.current = [];
         setTranscript([]);
         setInProgressTranscript('');
+        setAiInProgressTranscript('');
         setRealtimeMetrics({ pace: 0, fillerWords: 0, volume: 0 });
         currentInputTranscriptionRef.current = '';
         currentOutputTranscriptionRef.current = '';
+        userMessageFinalizedRef.current = false;
         nextStartTime = 0;
         onStateChange('connecting');
 
@@ -79,14 +92,15 @@ export const useConvoCoach = (
                         onStateChange('listening');
                         streamRef.current = stream;
                         sourceRef.current = audioContextRef.current!.createMediaStreamSource(streamRef.current);
-                        processorRef.current = audioContextRef.current!.createScriptProcessor(4096, 1, 1);
+                        // Smaller buffer for lower latency capture (CPU tradeoff)
+                        processorRef.current = audioContextRef.current!.createScriptProcessor(1024, 1, 1);
                         analyserRef.current = audioContextRef.current!.createAnalyser();
                         analyserRef.current.fftSize = 256;
 
-                        processorRef.current.onaudioprocess = (audioProcessingEvent) => {
+                        processorRef.current.onaudioprocess = (audioProcessingEvent: AudioProcessingEvent) => {
                             if (seq !== sessionSeqRef.current) return; // ignore late frames for stale session
                             const inputData = audioProcessingEvent.inputBuffer.getChannelData(0);
-                            setRealtimeMetrics(prev => ({ ...prev, volume: calculateVolume(inputData) }));
+                            setRealtimeMetrics((prev: RealtimeMetrics) => ({ ...prev, volume: calculateVolume(inputData) }));
 
                             const resampledData = resampleBuffer(inputData, audioProcessingEvent.inputBuffer.sampleRate, TARGET_SAMPLE_RATE);
                             const pcmBlob = createBlob(resampledData);
@@ -105,20 +119,43 @@ export const useConvoCoach = (
                         sourceRef.current.connect(analyserRef.current);
                         analyserRef.current.connect(processorRef.current);
                         processorRef.current.connect(audioContextRef.current!.destination);
+
+                        // Have AI (Leo) initiate the conversation with a short greeting
+                        // Many Gemini realtime APIs require an explicit response.create event to start speaking
+                        try {
+                            const greet = "Start the conversation: You are Leo, a friendly conversation coach. Greet the user briefly and ask an opening question.";
+                            (sessionRef.current as any)?.sendRealtimeInput?.({ response: { instructions: greet } });
+                        } catch (e) {
+                            console.warn('Could not trigger initial AI response automatically:', e);
+                        }
                     },
                     onmessage: async (message: LiveServerMessage) => {
                         if (seq !== sessionSeqRef.current) return; // ignore messages from stale sessions
+                        
+                        console.log('🔴 [WEBSOCKET] Message received:', message.serverContent);
+                        console.log('🔴 Has input transcription?', !!message.serverContent?.inputTranscription);
+                        console.log('🔴 Has output transcription?', !!message.serverContent?.outputTranscription);
+                        console.log('🔴 Turn complete?', !!message.serverContent?.turnComplete);
+                        
                         // Handle streaming of user's in-progress speech
                         if (message.serverContent?.inputTranscription) {
                             const text = message.serverContent.inputTranscription.text || '';
+                            console.log('🟢 [USER SPEECH] Received chunk:', text);
                             currentInputTranscriptionRef.current += text;
-                            setInProgressTranscript(currentInputTranscriptionRef.current);
+                            console.log('🟢 [USER SPEECH] Total accumulated:', currentInputTranscriptionRef.current);
+                            
+                            // Throttle UI updates to ~8 fps to reduce flicker
+                            const now = performance.now();
+                            if (now - lastInputUiUpdateRef.current > 120) {
+                                setInProgressTranscript(currentInputTranscriptionRef.current);
+                                lastInputUiUpdateRef.current = now;
+                            }
                 
                             if (turnStartTimeRef.current === 0 && text.trim()) {
                                 turnStartTimeRef.current = Date.now();
                             }
                 
-                            setRealtimeMetrics(prev => ({
+                            setRealtimeMetrics((prev: RealtimeMetrics) => ({
                                 ...prev,
                                 fillerWords: (currentInputTranscriptionRef.current.match(FILLER_WORDS_REGEX) || []).length,
                             }));
@@ -127,65 +164,78 @@ export const useConvoCoach = (
                         // Handle streaming of AI's in-progress speech
                         if (message.serverContent?.outputTranscription) {
                             const text = message.serverContent.outputTranscription.text || '';
+                            console.log('🟣 [AI SPEECH] Received chunk:', text);
                             currentOutputTranscriptionRef.current += text;
-                
-                            setTranscript(prev => {
-                                const last = prev[prev.length - 1];
-                                if (last && last.speaker === 'ai') {
-                                    const newTranscript = [...prev];
-                                    newTranscript[newTranscript.length - 1] = { ...last, text: currentOutputTranscriptionRef.current };
-                                    return newTranscript;
-                                }
-                                return [...prev, { speaker: 'ai', text: currentOutputTranscriptionRef.current }];
-                            });
+                            console.log('🟣 [AI SPEECH] Total accumulated:', currentOutputTranscriptionRef.current);
+                            
+                            const now = performance.now();
+                            // Update AI's in-progress transcript for display
+                            if (now - lastAiUiUpdateRef.current > 100) {
+                                setAiInProgressTranscript(currentOutputTranscriptionRef.current);
+                                lastAiUiUpdateRef.current = now;
+                            }
                         }
                         
-                        // When turn is complete, finalize the transcript entries for the turn
+                        // When turn is complete, finalize BOTH user and AI messages
                         if (message.serverContent?.turnComplete) {
+                            console.log('\n🔥🔥🔥 ========== TURN COMPLETE ========== 🔥🔥🔥');
+                            
                             const finalUserText = currentInputTranscriptionRef.current.trim();
                             const finalAiText = currentOutputTranscriptionRef.current.trim();
                             
-                            setTranscript(prev => {
-                                const newTranscript = [...prev];
-                                const lastIdx = newTranscript.length - 1;
-                                const last = newTranscript[lastIdx];
-                                let aiIndex = -1;
-
-                                // If we were streaming AI as the last entry, finalize its text in place
-                                if (last && last.speaker === 'ai') {
-                                    aiIndex = lastIdx;
-                                    if (finalAiText) {
-                                        newTranscript[lastIdx] = { speaker: 'ai', text: finalAiText };
-                                    } else {
-                                        // If no final AI text, keep whatever was streamed
-                                    }
-                                } else if (finalAiText) {
-                                    // No streamed AI entry; append final AI now and remember its index
-                                    newTranscript.push({ speaker: 'ai', text: finalAiText });
-                                    aiIndex = newTranscript.length - 1;
-                                }
-
-                                // Insert user's final text immediately before AI entry when possible
-                                if (finalUserText) {
-                                    if (aiIndex >= 0) {
-                                        newTranscript.splice(aiIndex, 0, { speaker: 'user', text: finalUserText });
-                                    } else {
-                                        newTranscript.push({ speaker: 'user', text: finalUserText });
-                                    }
-                                }
-                                return newTranscript;
-                            });
+                            console.log('🔥 USER FINAL TEXT:', finalUserText);
+                            console.log('🔥 AI FINAL TEXT:', finalAiText);
+                            console.log('🔥 CURRENT TRANSCRIPT LENGTH:', transcriptRef.current.length);
+                            console.log('🔥 CURRENT TRANSCRIPT:', transcriptRef.current);
                             
-                            // Reset for the next turn
+                            // Create new array and add messages
+                            const updatedTranscript: TranscriptEntry[] = [];
+                            
+                            // First copy all existing messages
+                            for (const entry of transcriptRef.current) {
+                                updatedTranscript.push(entry);
+                            }
+                            
+                            // Add user message
+                            if (finalUserText) {
+                                const now = new Date();
+                                const timestamp = now.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: true });
+                                updatedTranscript.push({ speaker: 'user', text: finalUserText, timestamp });
+                                console.log('✓ Added user message');
+                            }
+                            
+                            // Add AI message
+                            if (finalAiText) {
+                                const now = new Date();
+                                const timestamp = now.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: true });
+                                updatedTranscript.push({ speaker: 'ai', text: finalAiText, timestamp });
+                                console.log('✓ Added AI message');
+                            }
+                            
+                            console.log('🔥 NEW TRANSCRIPT LENGTH:', updatedTranscript.length);
+                            console.log('🔥 NEW TRANSCRIPT CONTENTS:', updatedTranscript);
+                            console.log('🔥 UPDATING STATE NOW...');
+                            
+                            // Update ref first
+                            transcriptRef.current = updatedTranscript;
+                            console.log('🔥 REF UPDATED');
+                            
+                            // Force state update with new array reference
+                            setTranscript([...updatedTranscript]);
+                            console.log('🔥 setTranscript() CALLED!');
+                            console.log('🔥🔥🔥 ===================================\n');
+                            
+                            // Reset for next turn
                             setInProgressTranscript('');
+                            setAiInProgressTranscript('');
                             currentInputTranscriptionRef.current = '';
                             currentOutputTranscriptionRef.current = '';
+                            userMessageFinalizedRef.current = false;
                             turnStartTimeRef.current = 0;
-                            setRealtimeMetrics(prev => ({ ...prev, pace: 0 }));
                         }
                 
                         // Handle AI audio playback
-                        const base64Audio = message.serverContent?.modelTurn?.parts[0]?.inlineData?.data;
+                        const base64Audio = message.serverContent?.modelTurn?.parts?.[0]?.inlineData?.data;
                         if (base64Audio) {
                             onStateChange('speaking');
                             const audioBuffer = await decodeAudioData(
@@ -267,7 +317,7 @@ export const useConvoCoach = (
         }
         if (analyserRef.current) analyserRef.current.disconnect();
         if (sourceRef.current) sourceRef.current.disconnect();
-        if (streamRef.current) streamRef.current.getTracks().forEach(track => track.stop());
+        if (streamRef.current) streamRef.current.getTracks().forEach((track: MediaStreamTrack) => track.stop());
         if (audioContextRef.current?.state !== 'closed') await audioContextRef.current?.close();
         if (outputAudioContextRef.current?.state !== 'closed') await outputAudioContextRef.current?.close();
 
@@ -280,10 +330,20 @@ export const useConvoCoach = (
             sessionRef.current = null;
         }
 
-        let finalTranscript = transcript;
-        if (currentInputTranscriptionRef.current.trim()) {
-            finalTranscript = [...transcript, { speaker: 'user', text: currentInputTranscriptionRef.current.trim() }];
+        // Get the latest transcript from ref
+        const finalTranscript: TranscriptEntry[] = [...transcriptRef.current];
+        
+        // Add any remaining user message if not finalized
+        if (currentInputTranscriptionRef.current.trim() && !userMessageFinalizedRef.current) {
+            finalTranscript.push({ speaker: 'user', text: currentInputTranscriptionRef.current.trim() });
         }
+        
+        // Add any remaining AI message
+        if (currentOutputTranscriptionRef.current.trim()) {
+            finalTranscript.push({ speaker: 'ai', text: currentOutputTranscriptionRef.current.trim() });
+        }
+
+        console.log('[ConvoCoach] Stopping session. Final transcript length:', finalTranscript.length);
 
         if (finalTranscript.length > 0) {
             try {
@@ -296,7 +356,7 @@ export const useConvoCoach = (
         } else {
             onSessionEnd(null); // No transcript, so no report
         }
-    }, [transcript, onSessionEnd]);
+    }, [onSessionEnd]);
 
     useEffect(() => {
         const interval = setInterval(() => {
@@ -305,13 +365,18 @@ export const useConvoCoach = (
                 const wordCount = (currentInputTranscriptionRef.current.match(/\S+/g) || []).length;
                 if (elapsedSeconds > 1) {
                     const wpm = Math.round((wordCount / elapsedSeconds) * 60);
-                    setRealtimeMetrics(prev => ({ ...prev, pace: wpm }));
+                    setRealtimeMetrics((prev: RealtimeMetrics) => ({ ...prev, pace: wpm }));
                 }
             }
         }, 1000);
 
         return () => clearInterval(interval);
     }, []);
+
+    // Sync ref with state
+    useEffect(() => {
+        transcriptRef.current = transcript;
+    }, [transcript]);
 
     useEffect(() => {
         return () => {
@@ -324,5 +389,22 @@ export const useConvoCoach = (
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, []);
 
-    return { transcript, inProgressTranscript, realtimeMetrics, analyser: analyserRef.current, startSession, stopSession };
+    return { 
+        transcript, 
+        inProgressTranscript, 
+        aiInProgressTranscript, 
+        realtimeMetrics, 
+        analyser: analyserRef.current, 
+        startSession, 
+        stopSession,
+        // Add debug function to manually add messages
+        addTestMessage: (speaker: 'user' | 'ai', text: string) => {
+            const now = new Date();
+            const timestamp = now.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: true });
+            const newTranscript = [...transcriptRef.current, { speaker, text, timestamp }];
+            transcriptRef.current = newTranscript;
+            setTranscript([...newTranscript]);
+            console.log('Test message added. Total:', newTranscript.length);
+        }
+    };
 };
